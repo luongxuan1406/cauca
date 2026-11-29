@@ -1,0 +1,747 @@
+(() => {
+    if (window.__CC_AUTO_STOP__) window.__CC_AUTO_STOP__();
+
+    const RECIPE_KEY = "cc_auto_saved_recipes_v1";
+    let savedRecipes = {};
+    try {
+        savedRecipes = JSON.parse(localStorage.getItem(RECIPE_KEY) || "{}") || {};
+    } catch {
+        savedRecipes = {};
+    }
+
+    const state = {
+        enabled: false,
+        pondId: null,
+        xaEvery: 5,
+        autoCan: "4-2",
+        needAutoCan: false,
+        skipTap: false,
+        autoBuyLeaders: true,
+        normalCasts: 0,
+        chargingStartedAt: 0,
+        waitingStartedAt: 0,
+        lastActionAt: 0,
+        strikeLockUntil: 0,
+        restArmUntil: 0,
+        lastState: "",
+        statusText: "Đang tắt",
+        stats: {
+            strikes: 0,
+            hooks: 0,
+            landed: 0,
+            lost: 0,
+        },
+        timer: null,
+    };
+
+    const now = () => performance.now();
+
+    function fireKey(type, code, key) {
+        const ev = new KeyboardEvent(type, {
+            code,
+            key,
+            keyCode: code === "Space" ? 32 : code === "KeyE" ? 69 : 0,
+            which: code === "Space" ? 32 : code === "KeyE" ? 69 : 0,
+            bubbles: true,
+            cancelable: true,
+        });
+        window.dispatchEvent(ev);
+    }
+
+    function releaseControls() {
+        if (window.CC?.Game?.input) {
+            CC.Game.input.holdKey = false;
+            CC.Game.input.down = false;
+            CC.Game.input.left = false;
+            CC.Game.input.right = false;
+        }
+        fireKey("keyup", "Space", " ");
+    }
+
+    function clickEl(selector) {
+        const el = document.querySelector(selector);
+        if (!el || el.disabled) return false;
+        el.click();
+        return true;
+    }
+
+    function isOverlayOpen() {
+        const ov = document.getElementById("overlay");
+        return ov && !ov.classList.contains("hidden");
+    }
+
+    function updateStatsUI() {
+        const rateEl = document.getElementById("cc-auto-rate");
+        if (rateEl) {
+            const { strikes, hooks, landed } = state.stats;
+            const hookPct = strikes > 0 ? Math.round((hooks / strikes) * 100) : 0;
+            const landPct = hooks > 0 ? Math.round((landed / hooks) * 100) : 0;
+            rateEl.textContent = `Dính: ${hooks}/${strikes} (${hookPct}%) · Lên: ${landed}/${hooks} (${landPct}%)`;
+        }
+        const pondEl = document.getElementById("cc-auto-pond-stat");
+        if (pondEl && window.CC?.Pond) {
+            const p = CC.Pond;
+            const waveTag = p.inWave ? "🔥" : "·";
+            pondEl.textContent = `Ổ: Cá ${(p.fish || 0).toFixed(2)} · Mồi ${(p.food || 0).toFixed(1)} · q ${(p.q || 0).toFixed(2)} ${waveTag}`;
+        }
+    }
+
+    function setStatus(text) {
+        state.statusText = text;
+        const el = document.getElementById("cc-auto-status");
+        if (el) el.textContent = text;
+        updateStatsUI();
+    }
+
+    function hasHookBait(rig) {
+        if (!rig) return false;
+        if (CC.Rig?.hasBait) return CC.Rig.hasBait(rig);
+        const w = CC.BAIT?.w || 0.026;
+        return (rig.baits?.[0] || 0) + (rig.baits?.[1] || 0) > w * 0.15;
+    }
+
+    function snapshotRecipes() {
+        const bowls = CC.P?.bowls;
+        if (!bowls) return;
+        let changed = false;
+        for (const kind of ["cau", "xa"]) {
+            const b = bowls[kind];
+            if (b && b.parts && Object.keys(b.parts).length > 0) {
+                savedRecipes[kind] = {
+                    parts: { ...b.parts },
+                    water: b.water ?? 1,
+                    style: b.style || "keo",
+                    vo: b.vo ?? 1,
+                    hat: b.hat || "vua",
+                };
+                changed = true;
+            }
+        }
+        if (changed) {
+            try {
+                localStorage.setItem(RECIPE_KEY, JSON.stringify(savedRecipes));
+            } catch { }
+        }
+    }
+
+    function autoMixBowl(kind) {
+        const r = savedRecipes[kind];
+        if (!r || !r.parts || !CC.Bait?.makeBowl || !CC.P?.inv) {
+            return { ok: false, reason: `Chưa có công thức mồi ${kind === "xa" ? "xả" : "câu"}!` };
+        }
+
+        // Tự mua nguyên liệu nếu kho thiếu
+        for (const id in r.parts) {
+            const need = r.parts[id] || 0;
+            while ((CC.P.inv[id] || 0) < need) {
+                const ing = CC.ING_BY_ID?.[id];
+                if (!ing) return { ok: false, reason: `Không rõ NL: ${id}` };
+                if ((CC.P.money || 0) < ing.price) {
+                    return { ok: false, reason: `Thiếu tiền mua ${ing.name}!` };
+                }
+                CC.P.money -= ing.price;
+                CC.P.inv[id] = (CC.P.inv[id] || 0) + (ing.pack || 1);
+            }
+        }
+
+        const bowl = CC.Bait.makeBowl(r.parts, r.water, kind, {
+            style: r.style,
+            vo: r.vo,
+            hat: r.hat,
+        });
+        if (!bowl) return { ok: false, reason: "Lỗi trộn mồi!" };
+
+        for (const id in r.parts) {
+            CC.P.inv[id] = Math.max(0, (CC.P.inv[id] || 0) - (r.parts[id] || 0));
+        }
+        CC.P.bowls[kind] = bowl;
+        CC.Quests?.emit?.("mix", { kind });
+        if (CC.world && CC.Bait.uPhut) CC.world.minutes += CC.Bait.uPhut();
+        CC.save?.();
+        CC.UI?.refresh?.();
+        return { ok: true };
+    }
+
+    function ensureSupplies() {
+        // 1. Tự mua thẻo buộc sẵn nếu hết (40k / 10 bộ)
+        if ((CC.P.leaders || 0) <= 0) {
+            if (state.autoBuyLeaders && (CC.P.money || 0) >= 40) {
+                CC.P.money -= 40;
+                CC.P.leaders = (CC.P.leaders || 0) + 10;
+                CC.save?.();
+                CC.UI?.refresh?.();
+                setStatus("Đã tự mua +10 bộ thẻo (40k)!");
+            } else {
+                setStatus("Dừng: Hết thẻo (không đủ 40k)!");
+                return false;
+            }
+        }
+
+        // 2. Tự cân lại độ sâu phao nếu quá sâu so với cần
+        if (CC.G.tooDeep && CC.Rig?.findBottomSet && CC.bottomDepth) {
+            CC.Game.applyRig?.();
+            const d = CC.bottomDepth(CC.G.spotX) * 100;
+            CC.P.set = Math.round(CC.Rig.findBottomSet(CC.G.rig, d) * 2) / 2;
+            CC.Game.applyRig?.();
+            CC.UI?.refresh?.();
+            setStatus(`Đã tự dò đáy chỉnh phao (${CC.P.set}cm)`);
+        }
+
+        // 3. Tự mua nguyên liệu & trộn mồi câu / xả
+        snapshotRecipes();
+        const bowls = CC.P?.bowls;
+        if (!bowls) return false;
+
+        if (!bowls.cau || bowls.cau.portions <= 0) {
+            const res = autoMixBowl("cau");
+            if (res.ok) {
+                setStatus("Đã tự mua NL & trộn mồi câu!");
+            } else {
+                setStatus(res.reason);
+                return false;
+            }
+        }
+
+        if (state.xaEvery > 0 && (!bowls.xa || bowls.xa.portions <= 0)) {
+            const res = autoMixBowl("xa");
+            if (res.ok) {
+                setStatus("Đã tự mua NL & trộn mồi xả!");
+            }
+        }
+        return true;
+    }
+
+    function handleCatchOrPayout() {
+        if (clickEl('#panel-body button[data-act="c-latvot"]')) {
+            setStatus("Đã nhận thưởng & thả cá!");
+            return true;
+        }
+        if (clickEl('#panel-body button[data-act="c-keep"]')) {
+            setStatus("Đã bỏ cá vào rọng!");
+            return true;
+        }
+        if (clickEl('#panel-body button[data-act="c-release"]')) {
+            setStatus("Đã thả cá!");
+            return true;
+        }
+        if (clickEl('#panel-body button[data-act="payout"]')) {
+            setStatus("Đã nhận tiền tổng kết ca!");
+            return true;
+        }
+        return false;
+    }
+
+    function pickBestSpot() {
+        const btns = Array.from(
+            document.querySelectorAll('#panel-body button[data-act="pick"]')
+        );
+        if (!btns.length) return false;
+
+        let bestBtn = btns[0];
+        let bestQ = -1;
+        for (const b of btns) {
+            const id = parseInt(b.dataset.id, 10);
+            const spotObj = !isNaN(id) && CC.PondMap?.spot ? CC.PondMap.spot(id) : null;
+            const q = spotObj && CC.PondMap?.quality ? CC.PondMap.quality(spotObj) : 0;
+            if (q > bestQ) {
+                bestQ = q;
+                bestBtn = b;
+            }
+        }
+        setStatus(`Chọn ô ${bestBtn.dataset.id || ""} (q=${bestQ.toFixed(2)})`);
+        bestBtn.click();
+        return true;
+    }
+
+    function handleTicketAndMap() {
+        const t = now();
+        if (t - state.lastActionAt < 500) return;
+
+        if (pickBestSpot()) {
+            state.normalCasts = 0;
+            state.needAutoCan = true;
+            state.lastActionAt = t;
+            return;
+        }
+
+        const targetPond = state.pondId || CC.P?.pondId || "rophi";
+        const buyBtn = document.querySelector(
+            `#panel-body button[data-act="buyticket"][data-id="${targetPond}"]`
+        );
+        if (buyBtn) {
+            if (buyBtn.disabled) {
+                setStatus("Không đủ tiền mua vé!");
+                state.enabled = false;
+                updateToggleUI();
+                return;
+            }
+            snapshotRecipes();
+            setStatus(`Mua vé hồ: ${targetPond}`);
+            buyBtn.click();
+            state.lastActionAt = t;
+            return;
+        }
+
+        setStatus("Hết ca, đang mở Chọn hồ...");
+        if (!clickEl('#hud-tr button[data-panel="pond"]')) {
+            CC.UI?.open?.("pond");
+        }
+        state.lastActionAt = t;
+    }
+
+    function handleFight(f, t) {
+        const baseLeader = CC.line ? CC.line().leader : 10;
+        // Tính đúng sức thẻo thực tế sau khi bị cọ mòn (fray)
+        const effLeader = baseLeader * Math.max(0.2, 1 - (f.fray || 0));
+        const ratio = effLeader > 0 ? f.Ts / effLeader : 0;
+        const phaseK = f.phase ? f.phase().k : f.state;
+        const isHeavy = (f.w || 0) >= 25 || !!f.vip;
+
+        // 1. Vớt cá ngay khi nổi đầu vào tầm vợt
+        if (f.landable) {
+            if (t - state.lastActionAt > 200) {
+                setStatus("Vớt cá!");
+                releaseControls();
+                CC.Game.net ? CC.Game.net() : fireKey("keydown", "KeyE", "e");
+                state.lastActionAt = t;
+            }
+            return;
+        }
+
+        // 2. Phát hiện sớm chướng ngại vật (máy sục khí / cọc ranh ô):
+        // Kiểm tra cả f.toObstacle (cá vừa nhắm vào sục từ xa), f.obstacleWarn và khoảng cách thực tế < r * 4.5
+        let urgentObst = f.toObstacle || f.obstacleWarn || null;
+        let urgentDist = Infinity;
+        if (f.obstacles && f.obstacles.length) {
+            for (const o of f.obstacles) {
+                const d = Math.hypot(o.x - f.fx, o.lat - f.lat);
+                if (d < o.r * 4.5 && d < urgentDist) {
+                    urgentDist = d;
+                    urgentObst = o;
+                }
+            }
+        }
+        if (urgentObst && urgentDist === Infinity) {
+            urgentDist = Math.hypot(urgentObst.x - f.fx, urgentObst.lat - f.lat);
+        }
+
+        // 3. Điều hướng A/D (A/left -> kéo sang TRÁI -lat; D/right -> kéo sang PHẢI +lat):
+        // Ưu tiên: né sục/cọc -> tránh lấn ô bên -> chủ động bẻ đầu cá -> giữ vùng nước thoáng
+        let steerLeft = false;
+        let steerRight = false;
+        if (urgentObst) {
+            // Fix ngược dấu: nếu chướng ngại ở bên PHẢI cá (o.lat > f.lat) -> kéo TRÁI (steerLeft = true)
+            // Nếu cá đã vượt ngang/ra ngoài chướng ngại -> kéo về giữa hồ (lat = 0)
+            if (Math.abs(f.lat) > Math.abs(urgentObst.lat) - 0.3) {
+                steerLeft = f.lat > 0;
+                steerRight = f.lat < 0;
+            } else {
+                const diff = urgentObst.lat - f.lat;
+                steerLeft = diff >= 0;
+                steerRight = diff < 0;
+            }
+        } else if (f.laneWarn) {
+            steerLeft = f.laneWarn > 0;
+            steerRight = f.laneWarn < 0;
+        } else if (Math.abs(f.vz || 0) > 0.25) {
+            // Chủ động bẻ đầu cá ngược chiều chạy ngang -> kích hoạt "turned" trừ thêm sức cá
+            steerLeft = f.vz > 0.25;
+            steerRight = f.vz < -0.25;
+        } else if (f.obstacles && f.obstacles.length && f.fx > 7 && f.lat > 0.2) {
+            // Hồ VIP có máy sục ở lat=+2.0: chủ động ép cá sang vùng thoáng bên trái (lat <= 0)
+            steerLeft = true;
+        } else if (Math.abs(f.lat || 0) > 1.3) {
+            steerLeft = f.lat > 1.3;
+            steerRight = f.lat < -1.3;
+        }
+        CC.Game.input.left = steerLeft;
+        CC.Game.input.right = steerRight;
+
+        // 4. Nghỉ tay ngắn khi mỏi tay (arm < 0.24) để hồi lực giữ cần
+        if (f.arm != null && f.arm < 0.24 && t >= state.restArmUntil) {
+            state.restArmUntil = t + 1600;
+        }
+        const restingArm = t < state.restArmUntil && f.arm != null && f.arm < 0.55;
+
+        // 5. Quy tắc GHÌ / THẢ tối ưu (siết ngưỡng an toàn hơn cho cá khủng >= 25kg / VIP)
+        const maxRatio = isHeavy ? 0.78 : 0.84;
+        const maxOver = isHeavy ? 0.008 : 0.012;
+        const maxRod = isHeavy ? 0.78 : 0.82;
+
+        const mustHold = (f.stretch || 0) < -0.04 || (f.buongT || 0) > 2.0;
+        const rodDanger = !!f.rodWarn || (f.rodStress || 0) > maxRod || (f.crack || 0) > 0.08;
+        // Khi đang kéo bẻ đầu né máy sục mà lực dây vẫn trong ngưỡng an toàn, giữ ghì nhẹ để không bị phiYield mất lái
+        const steeringOffObst = !!urgentObst && !f.chafing && ratio < maxRatio - 0.04 && !rodDanger;
+
+        const danger =
+            f.overAcc > maxOver ||
+            ratio > maxRatio ||
+            f.overload ||
+            rodDanger ||
+            (f.deep && ratio > 0.72) ||
+            (f.chafing && ratio > 0.58) ||
+            !!f.warn ||
+            (f.surgeIn || 0) > 0 ||
+            (f.burstT || 0) > 0 ||
+            (!steeringOffObst && phaseK === "run" && ratio > 0.5);
+
+        if (danger) {
+            CC.Game.input.holdKey = false;
+            const tag = rodDanger
+                ? "CẦN"
+                : f.chafing
+                    ? "CỌ SỤC"
+                    : f.deep && ratio > 0.72
+                        ? "NUỐT SÂU"
+                        : f.surgeIn > 0
+                            ? "SẮP VÙNG"
+                            : f.burstT > 0
+                                ? "BỨT TỐC"
+                                : f.warn || (phaseK === "run" ? "CHẠY" : "CĂNG");
+            setStatus(`THẢ (${Math.round(ratio * 100)}% · ${tag})`);
+        } else if (mustHold || steeringOffObst) {
+            CC.Game.input.holdKey = true;
+            setStatus(
+                steeringOffObst
+                    ? `BẺ LÁI NÉ ${urgentObst.ten || "SỤC"} (${Math.round(ratio * 100)}%)`
+                    : `GHÌ thu dây (${Math.round(ratio * 100)}%)`
+            );
+        } else if (restingArm) {
+            CC.Game.input.holdKey = false;
+            setStatus(`Nghỉ tay (${Math.round((f.arm || 0) * 100)}%)`);
+        } else if (
+            ratio < 0.66 ||
+            (f.gulping && ratio < 0.76) ||
+            (f.stamina < 0.45 && (f.fy || -1) > -0.6 && ratio < 0.76)
+        ) {
+            CC.Game.input.holdKey = true;
+            setStatus(
+                `GHÌ (${Math.round(ratio * 100)}% · sức cá ${Math.round(f.stamina * 100)}%)`
+            );
+        }
+    }
+
+    function tick() {
+        if (!state.enabled || !window.CC || !CC.G || !CC.P) return;
+
+        snapshotRecipes();
+        const G = CC.G;
+        const t = now();
+
+        if (state.lastState !== G.state) {
+            if (state.lastState === "fighting") {
+                releaseControls();
+                if (G.state === "landed") {
+                    state.stats.landed++;
+                } else {
+                    state.stats.lost++;
+                }
+            }
+            if (G.state === "fighting") {
+                state.stats.hooks++;
+            }
+            if (G.state === "waiting") {
+                state.waitingStartedAt = t;
+            }
+            state.lastState = G.state;
+        }
+
+        // 1. Hết ca -> tổng kết -> mua vé + chọn ô q cao nhất
+        if (!CC.P.ca || !CC.P.ca.active || !CC.P.ca.o) {
+            if (
+                isOverlayOpen() &&
+                !document.querySelector('#panel-body button[data-act="buyticket"]') &&
+                !document.querySelector('#panel-body button[data-act="pick"]')
+            ) {
+                if (t - state.lastActionAt > 650) {
+                    if (!handleCatchOrPayout()) {
+                        setStatus("Đóng bảng tổng kết...");
+                        clickEl("#panel-close") || CC.UI?.close?.();
+                    }
+                    state.lastActionAt = t;
+                }
+                return;
+            }
+            handleTicketAndMap();
+            return;
+        }
+
+        // 2. Đóng thẻ cá / tự cân phao khi mới vào ca / đóng bảng phụ
+        if (G.state === "landed" || isOverlayOpen()) {
+            if (t - state.lastActionAt > 650) {
+                const autoSetupBtn = document.querySelector('#panel-body button[data-act="auto"]');
+                if (autoSetupBtn && state.needAutoCan && state.autoCan) {
+                    const [n, m] = state.autoCan.split("-");
+                    const exactBtn = document.querySelector(
+                        `#panel-body button[data-act="auto"][data-n="${n}"][data-m="${m}"]`
+                    );
+                    if (exactBtn) {
+                        exactBtn.click();
+                    } else {
+                        CC.UI?.onAction?.("auto", { dataset: { n, m } });
+                    }
+                    state.needAutoCan = false;
+                    setStatus(`Đã tự cân ${n} câu ${m}!`);
+                    state.lastActionAt = t;
+                    return;
+                }
+                if (!handleCatchOrPayout()) {
+                    setStatus("Đóng bảng...");
+                    clickEl("#panel-close") || CC.UI?.close?.();
+                }
+                state.lastActionAt = t;
+            }
+            return;
+        }
+
+        // 3. Cầm cần -> kiểm tra thẻo/phao/mồi -> giữ food ở vùng vàng 6..9.5 -> nạp lực
+        if (G.state === "hand") {
+            if (t - state.lastActionAt < 400) return;
+
+            if (!ensureSupplies()) {
+                state.enabled = false;
+                updateToggleUI();
+                return;
+            }
+
+            const xaBowl = CC.P.bowls?.xa;
+            const food = CC.Pond?.food ?? 0;
+            // Vùng vàng tối ưu fish * hunger * wave: food trong [6.0, 9.5]
+            const needBoost = food < 5.5;
+            const allowPeriodicXa = state.xaEvery > 0 && state.normalCasts >= state.xaEvery && food < 9.5;
+            const shouldXa = !!(xaBowl && xaBowl.portions > 0 && (needBoost || allowPeriodicXa));
+
+            if (shouldXa && !G.xa) {
+                CC.Game.toggleXa?.();
+                setStatus(needBoost ? `Bồi xả (mồi ổ ${food.toFixed(1)} < 5.5)...` : "Bật kẹp xả định kỳ...");
+                state.lastActionAt = t;
+                return;
+            }
+            if (!shouldXa && G.xa) {
+                CC.Game.toggleXa?.();
+                setStatus("Chuyển về mồi câu thường...");
+                state.lastActionAt = t;
+                return;
+            }
+
+            if (CC.Game?.input) CC.Game.input.down = false;
+            state.chargingStartedAt = t;
+            state.lastActionAt = t;
+            setStatus(
+                G.xa
+                    ? "Đang nạp lực quăng XẢ (chuẩn 78%)..."
+                    : `Đang nạp lực (${state.normalCasts + 1}/${state.xaEvery || "∞"})...`
+            );
+            fireKey("keydown", "Space", " ");
+            return;
+        }
+
+        // 4. Đang nạp lực -> thả đúng mốc 0.78 (tâm ổ tuyệt đối trong Q(): spotX + (power - 0.78) * 2.5)
+        if (G.state === "charging") {
+            if (G.power >= 0.775 || t - state.chargingStartedAt > 1600) {
+                if (G.xa) {
+                    state.normalCasts = 0;
+                } else {
+                    state.normalCasts++;
+                }
+                if (CC.Game?.input) CC.Game.input.down = true;
+                fireKey("keyup", "Space", " ");
+                state.lastActionAt = t;
+            }
+            return;
+        }
+
+        // 5. Đang chìm hoặc chờ cá -> ưu tiên bắt cá đang vào (kể cả lúc xả hoặc mồi vừa cạn)
+        if (G.state === "waiting" || G.state === "sinking") {
+            const isXa = G.rig?.kind === "xa";
+            const s = CC.Pond?.suitor;
+            const hasRealFish = !!(s && !s.lineOnly && !(state.skipTap && s.sp?.tap));
+
+            // Nếu đang có cá thật vào ăn (kể cả đang xả hoặc mồi vừa rã hết) -> KHÔNG nhấc cần, canh giật bắt cá!
+            if (hasRealFish) {
+                const act = s.acts?.[s.i];
+                if (act && act.mouth) {
+                    const curQ = act.hookQ ?? 1;
+                    const hasBetterLater = s.acts
+                        .slice(s.i + 1)
+                        .some((a) => a.mouth && !a.soon && (a.hookQ ?? 1) > curQ + 0.05);
+
+                    const timeLeft = (act.dur || 0) - s.t;
+                    const safeWindow = s.t >= 0.075 && timeLeft >= 0.075;
+
+                    if (!hasBetterLater && !act.soon && safeWindow && t > state.strikeLockUntil) {
+                        const hc = CC.Pond.hookChance
+                            ? CC.Pond.hookChance(s.sp, s.w, act, s.t, isXa)
+                            : { p: 0.7 };
+                        const minP = isXa ? 0.2 : 0.3;
+                        if (hc.p >= minP) {
+                            state.stats.strikes++;
+                            setStatus(
+                                `Giật${isXa ? " (xả)" : ""}! (${s.sp?.name || "cá"} ${s.w || ""}kg · ${Math.round(hc.p * 100)}%)`
+                            );
+                            fireKey("keydown", "Space", " ");
+                            setTimeout(() => fireKey("keyup", "Space", " "), 40);
+                            state.strikeLockUntil = t + 700;
+                            state.lastActionAt = t;
+                            return;
+                        }
+                    }
+                }
+                setStatus(
+                    `Cá vào${isXa ? " (lúc xả)" : ""}: ${s.sp?.name || "?"} ${s.w ? s.w + "kg" : ""} (${act?.type || "..."})`
+                );
+                return;
+            }
+
+            // Không có cá thật đang ăn: chỉ nhấc cần khi mồi trên lưỡi đã rã hết hoàn toàn (cả câu lẫn xả)
+            if (G.state === "waiting" && !hasHookBait(G.rig) && t > state.strikeLockUntil) {
+                setStatus(
+                    isXa
+                        ? "Xả đã rã hết — nhấc cần về câu..."
+                        : "Hết mồi trên lưỡi — nhấc cần vung lại..."
+                );
+                fireKey("keydown", "Space", " ");
+                setTimeout(() => fireKey("keyup", "Space", " "), 40);
+                state.strikeLockUntil = t + 750;
+                state.lastActionAt = t;
+                return;
+            }
+
+            if (s && state.skipTap && s.sp?.tap) {
+                setStatus(`Bỏ qua cá tạp: ${s.sp.name}`);
+                return;
+            }
+
+            if (G.state === "waiting") {
+                if (isXa && G.rig?.w0) {
+                    const pct = Math.round(
+                        Math.max(0, Math.min(1, ((G.rig.baits?.[0] || 0) + (G.rig.baits?.[1] || 0)) / (2 * G.rig.w0))) * 100
+                    );
+                    setStatus(`Ngâm xả rã mồi (${pct}%) — có cá sẽ giật...`);
+                } else {
+                    setStatus(`Chờ cá (${state.normalCasts}/${state.xaEvery || "∞"})...`);
+                }
+            }
+            return;
+        }
+
+        // 6. Đang dòng cá
+        if (G.state === "fighting" && G.fight) {
+            handleFight(G.fight, t);
+            return;
+        }
+
+        setStatus(`Trạng thái: ${G.state}`);
+    }
+
+    const oldUi = document.getElementById("cc-auto-box");
+    if (oldUi) oldUi.remove();
+
+    const box = document.createElement("div");
+    box.id = "cc-auto-box";
+    box.style.cssText = [
+        "position:fixed",
+        "left:12px",
+        "bottom:90px",
+        "z-index:99999",
+        "background:rgba(13,20,24,0.92)",
+        "color:#e6f1f5",
+        "border:1px solid rgba(255,255,255,0.18)",
+        "border-radius:10px",
+        "padding:8px 10px",
+        "font:12px/1.4 sans-serif",
+        "min-width:260px",
+        "box-shadow:0 4px 16px rgba(0,0,0,0.45)",
+    ].join(";");
+
+    const pondOptions = (window.CC?.PONDS || [])
+        .map((p) => `<option value="${p.id}">${p.name} (${p.ticket}k)</option>`)
+        .join("");
+
+    box.innerHTML = `
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;font-size:12px">
+        <b>🤖 Auto Câu Đài Pro</b>
+        <button id="cc-auto-btn" style="padding:3px 9px;border-radius:6px;border:0;cursor:pointer;font-weight:bold;background:#3a4b53;color:#fff;font-size:12px">BẬT</button>
+        </div>
+        <div style="margin-bottom:6px">
+        <select id="cc-auto-pond" style="width:100%;padding:3px 5px;border-radius:5px;background:#18242b;color:#fff;border:1px solid #354954;font-size:12px">
+            <option value="">Tự mua lại hồ hiện tại</option>
+            ${pondOptions}
+        </select>
+        </div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:5px;font-size:12px">
+        <span>Cân phao đầu ca:</span>
+        <select id="cc-auto-can" style="padding:2px 5px;border-radius:4px;background:#18242b;color:#fff;border:1px solid #354954;font-size:12px">
+            <option value="4-2" selected>Cân 4 câu 2</option>
+            <option value="3-1">Cân 3 câu 1</option>
+            <option value="3-2">Cân 3 câu 2</option>
+            <option value="5-3">Cân 5 câu 3</option>
+            <option value="2-2">Cân 2 câu 2</option>
+            <option value="">Tắt tự cân</option>
+        </select>
+        </div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:5px;font-size:12px">
+        <span>Xả định kỳ (lần câu):</span>
+        <input id="cc-auto-xa" type="number" min="0" max="50" value="5" style="width:48px;padding:2px 4px;border-radius:4px;background:#18242b;color:#fff;border:1px solid #354954;text-align:center;font-size:12px">
+        </div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;font-size:12px">
+        <label style="display:flex;align-items:center;gap:4px;cursor:pointer">
+            <input id="cc-auto-skiptap" type="checkbox"> Bỏ cá tạp
+        </label>
+        <label style="display:flex;align-items:center;gap:4px;cursor:pointer">
+            <input id="cc-auto-leaders" type="checkbox" checked> Tự mua thẻo
+        </label>
+        </div>
+        <div id="cc-auto-status" style="color:#8fd3a8;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">Đang tắt</div>
+        <div id="cc-auto-rate" style="color:#fbbf24;font-size:12px;margin-top:2px">Dính: 0/0 (0%) · Lên: 0/0 (0%)</div>
+        <div id="cc-auto-pond-stat" style="color:#94a3b8;font-size:12px;margin-top:2px">Ổ: --</div>
+    `;
+    document.body.appendChild(box);
+
+    function updateToggleUI() {
+        const btn = document.getElementById("cc-auto-btn");
+        if (!btn) return;
+        btn.textContent = state.enabled ? "TẮT" : "BẬT";
+        btn.style.background = state.enabled ? "#2e9f5b" : "#3a4b53";
+    }
+
+    document.getElementById("cc-auto-btn").onclick = () => {
+        state.enabled = !state.enabled;
+        if (!state.enabled) {
+            releaseControls();
+            setStatus("Đang tắt");
+        } else {
+            snapshotRecipes();
+            setStatus("Đang chạy...");
+        }
+        updateToggleUI();
+    };
+
+    document.getElementById("cc-auto-pond").onchange = (e) => {
+        state.pondId = e.target.value || null;
+    };
+
+    document.getElementById("cc-auto-can").onchange = (e) => {
+        state.autoCan = e.target.value || "";
+    };
+
+    document.getElementById("cc-auto-xa").onchange = (e) => {
+        state.xaEvery = Math.max(0, parseInt(e.target.value, 10) || 0);
+    };
+
+    document.getElementById("cc-auto-skiptap").onchange = (e) => {
+        state.skipTap = !!e.target.checked;
+    };
+
+    document.getElementById("cc-auto-leaders").onchange = (e) => {
+        state.autoBuyLeaders = !!e.target.checked;
+    };
+
+    state.timer = setInterval(tick, 20);
+
+    window.__CC_AUTO_STOP__ = () => {
+        clearInterval(state.timer);
+        releaseControls();
+        document.getElementById("cc-auto-box")?.remove();
+    };
+})();

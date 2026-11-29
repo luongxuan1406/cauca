@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Tom 2048 Auto</string>
+    <string name="accessibility_service_label">Tom 2048 Auto Swipe</string>
+    <string name="accessibility_service_desc">Cho phép tự động vuốt lên/xuống/trái/phải để chơi minigame 2048 trong My Talking Tom.</string>
+</resources>
